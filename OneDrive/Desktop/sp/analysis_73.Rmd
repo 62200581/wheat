@@ -1,0 +1,428 @@
+---
+title: "PCA and Volcano on 73.xlsx"
+author: ""
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 6)
+```
+
+# Load packages and data
+
+```{r libraries}
+library(readxl)
+library(tidyverse)
+library(writexl)
+library(ggrepel)
+```
+
+```{r set-folder}
+rmd_path <- knitr::current_input(dir = TRUE)
+if (!is.null(rmd_path) && nzchar(rmd_path)) {
+  setwd(dirname(rmd_path))
+}
+dir.create("figures", showWarnings = FALSE)
+getwd()
+```
+
+```{r sample-metadata}
+# 73.xlsx uses CW (15 DAA) and CG (26 DAA) sample names
+sample_cols <- c(
+  paste0("CW", rep(1:4, each = 3), "-", rep(1:3, 4)),
+  paste0("CG", rep(1:4, each = 3), "-", rep(1:3, 4))
+)
+meta <- tibble(
+  sample_id = sample_cols,
+  Time = rep(c("15 DAA", "26 DAA"), each = 12),
+  Layer = rep(rep(c("AL", "SA", "SE", "ETCS"), each = 3), 2)
+)
+```
+
+```{r read-and-transpose}
+# Read 73.xlsx: rows = genes, first column = Accession
+# Use sheet "Venn analysis" if present, otherwise first sheet
+sheets_73 <- readxl::excel_sheets("73.xlsx")
+sheet_73 <- if ("Venn analysis" %in% sheets_73) "Venn analysis" else sheets_73[1]
+message("Using sheet: ", sheet_73)
+raw <- read_excel("73.xlsx", sheet = sheet_73)
+colnames(raw)[1] <- "Accession"
+
+# Keep only sample columns that exist
+sample_cols <- intersect(sample_cols, colnames(raw))
+if (length(sample_cols) < 2) {
+  stop("73.xlsx needs at least 2 sample columns. Expected names like CW1-1, ..., CG4-3. Found in file: ", paste(head(colnames(raw), 20), collapse = ", "))
+}
+X <- raw %>% select(all_of(sample_cols)) %>% as.matrix()
+rownames(X) <- raw$Accession
+if (nrow(X) < 2) {
+  stop("73.xlsx has fewer than 2 genes (rows). Check the sheet has data.")
+}
+# Transpose: rows = samples, columns = genes (required for prcomp)
+X_t <- t(X)
+
+# Remove constant/zero-variance genes (prcomp cannot scale them)
+sd_genes <- apply(X_t, 2, sd, na.rm = TRUE)
+constant_genes <- which(sd_genes < 1e-10 | is.na(sd_genes))
+if (length(constant_genes) > 0) {
+  X_t <- X_t[, -constant_genes, drop = FALSE]
+  message("Removed ", length(constant_genes), " constant/zero-variance gene(s) for PCA.")
+}
+if (ncol(X_t) < 2 || nrow(X_t) < 2) {
+  stop("Not enough variable data for PCA: need at least 2 genes and 2 samples. After removing constant genes, you have ", nrow(X_t), " samples and ", ncol(X_t), " genes. Check 73.xlsx.")
+}
+```
+
+# PCA
+
+```{r pca}
+# Scale genes (center + scale) so no single gene dominates
+pca_fit <- prcomp(X_t, center = TRUE, scale. = TRUE)
+
+# Variance explained (%)
+var_explained <- summary(pca_fit)$importance[2, ] * 100
+var_explained
+```
+
+# PCA plot (Time = shape, Layer = color)
+
+```{r pca-scores}
+scores <- as.data.frame(pca_fit$x[, 1:2])
+scores$sample_id <- rownames(scores)
+scores <- scores %>%
+  left_join(meta, by = "sample_id")
+```
+
+```{r pca-plot, fig.cap = "73: PCA of samples (shape = Time, color = Layer)."}
+# Axis labels with variance %
+pct1 <- round(var_explained["PC1"], 1)
+pct2 <- round(var_explained["PC2"], 1)
+
+p_pca <- ggplot(scores, aes(x = PC1, y = PC2, color = Layer, shape = Time)) +
+  geom_point(size = 4, stroke = 0.8) +
+  scale_shape_manual(values = c("15 DAA" = 16, "26 DAA" = 17)) +
+  scale_color_manual(values = c(
+    "AL"   = "#2ca02c",
+    "SA"   = "#1f77b4",
+    "SE"   = "#ff7f0e",
+    "ETCS" = "#d62728"
+  )) +
+  labs(x = paste0("PC1 (", pct1, "%)"), y = paste0("PC2 (", pct2, "%)")) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "right", panel.grid.minor = element_blank())
+print(p_pca)
+ggsave("figures/73_01_PCA_plot.pdf", plot = p_pca, width = 8, height = 6)
+```
+
+# Excel: sample scores and gene loadings (positive / negative)
+
+```{r excel-sample-scores}
+# Sample scores with Positive/Negative for PC1 and PC2
+# Protein_ID filled with sample_id (e.g. AW1-1); replace with your lab/protein ID if you have one
+sample_scores_export <- scores %>%
+  mutate(
+    PC1_sign = if_else(PC1 >= 0, "Positive", "Negative"),
+    PC2_sign = if_else(PC2 >= 0, "Positive", "Negative")
+  ) %>%
+  mutate(Protein_ID = sample_id) %>%
+  select(sample_id, Time, Layer, Protein_ID, PC1, PC2, PC1_sign, PC2_sign)
+```
+
+```{r excel-gene-loadings}
+# Gene loadings: rotation matrix has columns PC1, PC2, ... (one row per gene)
+# Protein_ID: same as Gene by default (wheat TraesCS IDs often used as protein ID); replace with Uniprot etc. if you have a mapping
+loadings_df <- as.data.frame(pca_fit$rotation[, 1:2])
+loadings_df$Gene <- rownames(loadings_df)
+gene_loadings_export <- loadings_df %>%
+  rename(PC1_loading = PC1, PC2_loading = PC2) %>%
+  mutate(
+    Protein_ID = Gene,
+    PC1_sign = if_else(PC1_loading >= 0, "Positive", "Negative"),
+    PC2_sign = if_else(PC2_loading >= 0, "Positive", "Negative")
+  ) %>%
+  select(Gene, Protein_ID, PC1_loading, PC2_loading, PC1_sign, PC2_sign)
+```
+
+```{r excel-top20-proteins}
+# 20 important proteins by contribution to PC1 and PC2 (same as loading plot)
+top20_proteins_export <- gene_loadings_export %>%
+  mutate(contribution = sqrt(PC1_loading^2 + PC2_loading^2)) %>%
+  slice_max(contribution, n = 20) %>%
+  mutate(Rank = row_number()) %>%
+  select(Rank, Gene, Protein_ID, PC1_loading, PC2_loading, contribution, PC1_sign, PC2_sign)
+```
+
+```{r write-excel}
+# Excel file: Sample_scores | Gene_loadings | 20_important_proteins (PCA)
+# If "Permission denied": close the xlsx in Excel, then Knit again.
+excel_path <- "73_PCA_results.xlsx"
+sheets <- list(
+  Sample_scores         = sample_scores_export,
+  Gene_loadings         = gene_loadings_export,
+  "20_important_proteins" = top20_proteins_export
+)
+out_path <- tryCatch(
+  {
+    write_xlsx(sheets, path = excel_path)
+    excel_path
+  },
+  error = function(e) {
+    alt_path <- paste0("73_PCA_results_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".xlsx")
+    write_xlsx(sheets, path = alt_path)
+    message("Could not overwrite ", excel_path, " (close it in Excel). Saved as: ", alt_path)
+    alt_path
+  }
+)
+normalizePath(out_path, mustWork = TRUE)
+```
+
+**20 important proteins (PCA)** — by contribution to PC1/PC2:
+
+```{r print-20-pca-73, results = "asis"}
+cat(paste0(1:nrow(top20_proteins_export), ". ", top20_proteins_export$Gene, collapse = "\n"))
+```
+
+# Loading plot (PC1 vs PC2 loadings)
+
+Top 20 important proteins by contribution to PC1 and PC2 are labeled; others shown as small grey points.
+
+```{r loading-data}
+# Contribution = Euclidean distance of (PC1, PC2) loadings from origin
+loading_contribution <- gene_loadings_export %>%
+  mutate(contribution = sqrt(PC1_loading^2 + PC2_loading^2))
+# Top 20 important proteins to label
+n_top <- 20
+top_genes <- loading_contribution %>%
+  slice_max(contribution, n = n_top)
+```
+
+```{r loading-plot, fig.cap = "73: Loading plot: top 20 important proteins (by PC1/PC2 contribution) labeled."}
+pct1 <- round(var_explained["PC1"], 1)
+pct2 <- round(var_explained["PC2"], 1)
+
+p_loading <- ggplot(loading_contribution, aes(x = PC1_loading, y = PC2_loading)) +
+  geom_point(data = loading_contribution %>% anti_join(top_genes, by = "Gene"),
+             color = "grey70", size = 0.8, alpha = 0.6) +
+  geom_point(data = top_genes, color = "steelblue", size = 2) +
+  geom_text_repel(
+    data = top_genes,
+    aes(label = Gene),
+    size = 2.5,
+    max.overlaps = 20,
+    box.padding = 0.3,
+    segment.color = "grey40"
+  ) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+  labs(x = paste0("PC1 loading (", pct1, "%)"), y = paste0("PC2 loading (", pct2, "%)")) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+print(p_loading)
+ggsave("figures/73_02_Loading_plot.pdf", plot = p_loading, width = 8, height = 6)
+```
+
+# Volcano plot (15 DAA vs 26 DAA)
+
+**Comparison:** 15 DAA (samples AW1–AW4, all 4 layers) vs 26 DAA (samples AG1–AG4, all 4 layers). No single layer—all layers are combined in each time point.  
+**X-axis:** Left = higher at **15 DAA**; right = higher at **26 DAA**.  
+**Y-axis:** -log10(p-value); higher = more significant.
+
+```{r volcano-data}
+# Columns for each time point
+cols_15 <- meta %>% filter(Time == "15 DAA") %>% pull(sample_id)
+cols_26 <- meta %>% filter(Time == "26 DAA") %>% pull(sample_id)
+cols_15 <- intersect(cols_15, colnames(raw))
+cols_26 <- intersect(cols_26, colnames(raw))
+
+# Pseudocount to avoid log(0)
+pseudocount <- 1e-10
+
+# Per-gene: means, log2FC, t-test p-value (same as 37)
+volcano_df <- raw %>%
+  select(Accession, all_of(c(cols_15, cols_26))) %>%
+  rowwise() %>%
+  mutate(
+    mean_15DAA = mean(c_across(all_of(cols_15)), na.rm = TRUE),
+    mean_26DAA = mean(c_across(all_of(cols_26)), na.rm = TRUE)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    mean_15DAA = mean_15DAA + pseudocount,
+    mean_26DAA = mean_26DAA + pseudocount,
+    log2FC = log2(mean_26DAA / mean_15DAA)
+  ) %>%
+  select(Accession, mean_15DAA, mean_26DAA, log2FC)
+
+# t-test per gene (same as 37: explicit x15, x26 vectors)
+pvals <- map_dbl(seq_len(nrow(raw)), function(i) {
+  x15 <- as.numeric(raw[i, cols_15])
+  x26 <- as.numeric(raw[i, cols_26])
+  tryCatch(t.test(x15, x26)$p.value, error = function(e) NA)
+})
+volcano_df$pvalue <- pvals
+volcano_df <- volcano_df %>%
+  mutate(
+    neg_log10_pvalue = if_else(is.na(pvalue), 0, -log10(pvalue + 1e-300)),
+    log2FC = if_else(is.finite(log2FC), log2FC, 0),
+    Protein_ID = Accession,
+    significant = (pvalue < 0.05 & abs(log2FC) > 0.5)
+  ) %>%
+  mutate(significant = replace_na(significant, FALSE))
+```
+
+## Volcano: all proteins
+
+Full volcano with all proteins. Red = significant (p < 0.05, |log2FC| > 0.5); grey = not significant.
+
+```{r volcano-plot-all, fig.cap = "73: Volcano (all proteins): 15 DAA vs 26 DAA.", fig.width = 9, fig.height = 6, fig.dpi = 150}
+p_volcano_all <- ggplot(volcano_df, aes(x = log2FC, y = neg_log10_pvalue, color = significant)) +
+  geom_point(alpha = 0.7, size = 1.8) +
+  scale_color_manual(values = c("TRUE" = "red", "FALSE" = "grey60"), name = "Significant") +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey30", size = 0.5) +
+  geom_vline(xintercept = c(-0.5, 0.5), linetype = "dashed", color = "grey30", size = 0.5) +
+  annotate("text", x = -Inf, y = Inf, label = "Higher at 15 DAA", hjust = -0.1, vjust = 1.5, size = 3.5, color = "darkblue") +
+  annotate("text", x = Inf, y = Inf, label = "Higher at 26 DAA", hjust = 1.1, vjust = 1.5, size = 3.5, color = "darkblue") +
+  labs(
+    title = "73: Volcano: all proteins (15 DAA vs 26 DAA, all layers combined)",
+    x = "log2 fold change  (negative = more at 15 DAA, positive = more at 26 DAA)",
+    y = "-log10(p-value)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "top", panel.grid.minor = element_blank(), plot.title = element_text(size = 12, hjust = 0.5))
+print(p_volcano_all)
+ggsave("figures/73_03_Volcano_all_proteins.pdf", plot = p_volcano_all, width = 9, height = 6)
+```
+
+## Volcano: significant proteins (labeled)
+
+Same comparison with significant proteins highlighted and labeled (top 20 important by p-value).
+
+```{r volcano-significant-for-plot}
+# Significant proteins only (for larger points + labels on volcano)
+sig_proteins <- volcano_df %>% filter(significant)
+# Label top 20 most significant / important (by -log10(pvalue))
+n_label <- min(20, nrow(sig_proteins))
+sig_to_label <- sig_proteins %>% slice_max(neg_log10_pvalue, n = n_label)
+```
+
+```{r volcano-plot, fig.cap = "73: Significant proteins volcano. Red = significant (p < 0.05, |log2FC| > 0.5); labels = top 20 important.", fig.width = 10, fig.height = 7, fig.dpi = 150}
+# X-axis: positive log2FC = higher at 26 DAA (right); negative = higher at 15 DAA (left)
+p_volcano_sig <- ggplot(volcano_df, aes(x = log2FC, y = neg_log10_pvalue, color = significant)) +
+  geom_point(aes(size = significant), alpha = 0.7) +
+  scale_size_manual(values = c("TRUE" = 3.5, "FALSE" = 1.2), guide = "none") +
+  scale_color_manual(values = c("TRUE" = "red", "FALSE" = "grey60"), name = "Significant") +
+  geom_text_repel(
+    data = sig_to_label,
+    aes(label = Accession),
+    size = 2.8,
+    max.overlaps = 25,
+    box.padding = 0.35,
+    segment.color = "grey40",
+    color = "darkred"
+  ) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey30", size = 0.5) +
+  geom_vline(xintercept = c(-0.5, 0.5), linetype = "dashed", color = "grey30", size = 0.5) +
+  annotate("text", x = -Inf, y = Inf, label = "Higher at 15 DAA", hjust = -0.1, vjust = 1.5, size = 3.5, color = "darkblue") +
+  annotate("text", x = Inf, y = Inf, label = "Higher at 26 DAA", hjust = 1.1, vjust = 1.5, size = 3.5, color = "darkblue") +
+  labs(
+    title = "73: Significant proteins volcano (15 DAA vs 26 DAA, all layers combined)",
+    x = "log2 fold change  (negative = more at 15 DAA, positive = more at 26 DAA)",
+    y = "-log10(p-value)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    legend.position = "top",
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(size = 12, hjust = 0.5)
+  )
+print(p_volcano_sig)
+ggsave("figures/73_05_Volcano_significant_labeled.pdf", plot = p_volcano_sig, width = 10, height = 7)
+```
+
+```{r volcano-count-significant}
+# How many significant proteins (p < 0.05, |log2FC| > 0.5)
+n_sig <- sum(volcano_df$significant)
+cat("73: Number of significant proteins:", n_sig, "\n")
+```
+
+```{r volcano-excel}
+# Export volcano results to Excel. If "Permission denied": close 73_Volcano_results.xlsx in Excel, then Knit again.
+volcano_export <- volcano_df %>%
+  select(Gene = Accession, Protein_ID, mean_15DAA, mean_26DAA, log2FC, pvalue, neg_log10_pvalue, significant)
+
+significant_proteins_export <- volcano_df %>%
+  filter(significant) %>%
+  arrange(pvalue) %>%
+  select(Gene = Accession, Protein_ID, mean_15DAA, mean_26DAA, log2FC, pvalue, neg_log10_pvalue)
+
+# Top 20 important proteins from volcano (most significant by p-value)
+top20_volcano_export <- volcano_df %>%
+  filter(significant) %>%
+  arrange(pvalue) %>%
+  slice_head(n = 20) %>%
+  mutate(Rank = row_number()) %>%
+  select(Rank, Gene = Accession, Protein_ID, mean_15DAA, mean_26DAA, log2FC, pvalue, neg_log10_pvalue)
+
+volcano_sheets <- list(
+  Volcano_15_vs_26_DAA = volcano_export,
+  Significant_proteins = significant_proteins_export,
+  "20_important_proteins" = top20_volcano_export
+)
+volcano_path <- "73_Volcano_results.xlsx"
+volcano_out <- tryCatch(
+  {
+    write_xlsx(volcano_sheets, path = volcano_path)
+    volcano_path
+  },
+  error = function(e) {
+    alt <- paste0("73_Volcano_results_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".xlsx")
+    write_xlsx(volcano_sheets, path = alt)
+    message("Could not overwrite ", volcano_path, " (close it in Excel). Saved as: ", alt)
+    alt
+  }
+)
+normalizePath(volcano_out, mustWork = TRUE)
+```
+
+**20 important proteins (Volcano)** — top 20 significant by p-value:
+
+```{r print-20-volcano-73, results = "asis"}
+if (nrow(top20_volcano_export) > 0) {
+  cat(paste0(1:nrow(top20_volcano_export), ". ", top20_volcano_export$Gene, collapse = "\n"))
+} else {
+  cat("(Fewer than 20 significant proteins; all listed above in Significant_proteins sheet.)")
+}
+```
+
+## Volcano: significant proteins (no labels)
+
+Same comparison with significant proteins highlighted (larger red points), no gene labels.
+
+```{r volcano-plot-sig-no-label, fig.cap = "73: Volcano: significant proteins highlighted, no labels.", fig.width = 9, fig.height = 6, fig.dpi = 150}
+p_volcano_sig_nolab <- ggplot(volcano_df, aes(x = log2FC, y = neg_log10_pvalue, color = significant)) +
+  geom_point(aes(size = significant), alpha = 0.7) +
+  scale_size_manual(values = c("TRUE" = 3.5, "FALSE" = 1.2), guide = "none") +
+  scale_color_manual(values = c("TRUE" = "red", "FALSE" = "grey60"), name = "Significant") +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "grey30", size = 0.5) +
+  geom_vline(xintercept = c(-0.5, 0.5), linetype = "dashed", color = "grey30", size = 0.5) +
+  annotate("text", x = -Inf, y = Inf, label = "Higher at 15 DAA", hjust = -0.1, vjust = 1.5, size = 3.5, color = "darkblue") +
+  annotate("text", x = Inf, y = Inf, label = "Higher at 26 DAA", hjust = 1.1, vjust = 1.5, size = 3.5, color = "darkblue") +
+  labs(
+    title = "73: Volcano: significant proteins (15 DAA vs 26 DAA, no labels)",
+    x = "log2 fold change  (negative = more at 15 DAA, positive = more at 26 DAA)",
+    y = "-log10(p-value)"
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "top", panel.grid.minor = element_blank(), plot.title = element_text(size = 12, hjust = 0.5))
+print(p_volcano_sig_nolab)
+ggsave("figures/73_04_Volcano_significant_no_labels.pdf", plot = p_volcano_sig_nolab, width = 9, height = 6)
+```
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```

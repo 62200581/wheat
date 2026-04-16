@@ -1,0 +1,138 @@
+---
+title: "Circular Color Map"
+author: ""
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+  pdf_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+if (!requireNamespace("circlize", quietly = TRUE)) install.packages("circlize", repos = "https://cloud.r-project.org")
+if (!requireNamespace("readxl", quietly = TRUE)) install.packages("readxl", repos = "https://cloud.r-project.org")
+if (!requireNamespace("dplyr", quietly = TRUE)) install.packages("dplyr", repos = "https://cloud.r-project.org")
+library(readxl)
+library(dplyr)
+library(circlize)
+```
+
+## Load Data
+
+```{r load-data}
+# Use folder of this Rmd as working directory
+rmd_path <- knitr::current_input(dir = TRUE)
+if (!is.null(rmd_path) && nzchar(rmd_path)) setwd(dirname(rmd_path))
+dir.create("../figures", showWarnings = FALSE, recursive = TRUE)
+
+infile <- "colurmap.xlsx"
+df <- read_excel(infile, sheet = 1)
+
+# Amino acid names in 2nd column
+aa_name <- as.character(df[[2]])
+aa_name <- trimws(aa_name)
+aa_name[aa_name == ""] <- NA
+
+# Keep only AW/BW/CW columns, then collapse replicates:
+# AW1, AW1.1, AW1.2 -> AW1 (mean), etc.
+keep_cols <- grep("^(AW|BW|CW)", names(df), value = TRUE)
+mat_raw <- as.data.frame(df[, keep_cols, drop = FALSE])
+mat_raw[] <- lapply(mat_raw, as.numeric)
+
+base_names <- gsub("\\.\\d+$", "", names(mat_raw))
+base_levels <- c(paste0("AW", 1:4), paste0("BW", 1:4), paste0("CW", 1:4))
+base_names <- factor(base_names, levels = base_levels)
+
+mat_collapsed <- sapply(levels(base_names), function(b) {
+  cols <- which(base_names == b)
+  if (length(cols) == 0) return(rep(NA_real_, nrow(mat_raw)))
+  rowMeans(as.matrix(mat_raw[, cols, drop = FALSE]), na.rm = TRUE)
+})
+mat <- as.matrix(mat_collapsed)
+colnames(mat) <- levels(base_names)
+
+# Keep valid rows only
+keep <- !is.na(aa_name)
+mat <- mat[keep, , drop = FALSE]
+aa_name <- aa_name[keep]
+rownames(mat) <- aa_name
+
+cat("Using collapsed columns:", paste(colnames(mat), collapse = ", "), "\n")
+dim(mat)
+```
+
+## Row Z-Score Matrix
+
+```{r zscore}
+row_z <- t(scale(t(mat), center = TRUE, scale = TRUE))
+row_z[!is.finite(row_z)] <- 0
+
+summary(as.vector(row_z))
+```
+
+## Circular Color Map
+
+```{r circular-plot, fig.width=10, fig.height=10}
+col_fun <- colorRamp2(c(-2, 0, 2), c("#2166AC", "#F7F7F7", "#B2182B"))
+
+circos.clear()
+circos.par(start.degree = 90, gap.degree = 2, track.margin = c(0.01, 0.01))
+circos.heatmap(
+  row_z,
+  col = col_fun,
+  cluster = TRUE,
+  dend.side = "inside",
+  dend.track.height = 0.12,
+  rownames.side = "outside",
+  rownames.cex = 0.45,
+  rownames.col = "black",
+  bg.border = NA,
+  cell.border = "white",
+  cell.lwd = 0.4
+)
+title("Circular Color Map (row z-score)")
+circos.clear()
+```
+
+## Save PDF and PNG
+
+```{r save-files}
+col_fun <- colorRamp2(c(-2, 0, 2), c("#2166AC", "#F7F7F7", "#B2182B"))
+
+save_circle <- function(outfile, type = c("pdf", "png")) {
+  type <- match.arg(type)
+  if (type == "pdf") {
+    pdf(outfile, width = 10, height = 10)
+  } else {
+    png(outfile, width = 3000, height = 3000, res = 300)
+  }
+  circos.clear()
+  circos.par(start.degree = 90, gap.degree = 2, track.margin = c(0.01, 0.01))
+  circos.heatmap(
+    row_z,
+    col = col_fun,
+    cluster = TRUE,
+    dend.side = "inside",
+    dend.track.height = 0.12,
+    rownames.side = "outside",
+    rownames.cex = 0.45,
+    rownames.col = "black",
+    bg.border = NA,
+    cell.border = "white",
+    cell.lwd = 0.4
+  )
+  title("Circular Color Map (row z-score)")
+  dev.off()
+  circos.clear()
+}
+
+pdf_out <- "../figures/Circular_colormap.pdf"
+png_out <- "../figures/Circular_colormap.png"
+save_circle(pdf_out, "pdf")
+save_circle(png_out, "png")
+
+cat("Saved:", normalizePath(pdf_out, mustWork = TRUE), "\n")
+cat("Saved:", normalizePath(png_out, mustWork = TRUE), "\n")
+```
