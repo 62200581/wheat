@@ -1,0 +1,293 @@
+---
+title: "37, 55, 73 — Venn, Heatmap, and full results"
+author: ""
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+  pdf_document:
+    toc: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.width = 8, fig.height = 7)
+if (!requireNamespace("ggvenn", quietly = TRUE)) install.packages("ggvenn", repos = "https://cloud.r-project.org")
+if (!requireNamespace("pheatmap", quietly = TRUE)) install.packages("pheatmap", repos = "https://cloud.r-project.org")
+```
+
+```{r libraries}
+library(readxl)
+library(tidyverse)
+library(writexl)
+library(ggvenn)
+library(pheatmap)
+library(grid)
+```
+
+```{r set-folder}
+rmd_path <- knitr::current_input(dir = TRUE)
+if (!is.null(rmd_path) && nzchar(rmd_path)) setwd(dirname(rmd_path))
+dir.create("figures", showWarnings = FALSE)
+```
+
+# 1. Data and volcano stats
+
+Input: **37.xlsx**, **55.xlsx**, **73.xlsx** — sheet **"Venn analysis"** (or first sheet). First column = Gene/Accession. Volcano: 15 DAA vs 26 DAA; significant = p &lt; 0.05 and |log2FC| &gt; 0.5.
+
+```{r volcano-fun, include = FALSE}
+pseudocount <- 1e-10
+cols_37_15 <- paste0("AW", rep(1:4, each = 3), "-", rep(1:3, 4))
+cols_37_26 <- paste0("AG", rep(1:4, each = 3), "-", rep(1:3, 4))
+cols_55_15 <- paste0("BW", rep(1:4, each = 3), "-", rep(1:3, 4))
+cols_55_26 <- paste0("BG", rep(1:4, each = 3), "-", rep(1:3, 4))
+cols_73_15 <- paste0("CW", rep(1:4, each = 3), "-", rep(1:3, 4))
+cols_73_26 <- paste0("CG", rep(1:4, each = 3), "-", rep(1:3, 4))
+
+build_volcano <- function(path, cols_15, cols_26, suffix) {
+  sh <- readxl::excel_sheets(path)
+  sheet <- if ("Venn analysis" %in% sh) "Venn analysis" else sh[1]
+  raw <- read_excel(path, sheet = sheet)
+  colnames(raw)[1] <- "Accession"
+  cols_15 <- intersect(cols_15, colnames(raw))
+  cols_26 <- intersect(cols_26, colnames(raw))
+  if (length(cols_15) < 1 || length(cols_26) < 1) return(tibble(Gene = character(0)))
+  d <- raw %>%
+    select(Accession, all_of(c(cols_15, cols_26))) %>%
+    rowwise() %>%
+    mutate(mean_15 = mean(c_across(all_of(cols_15)), na.rm = TRUE), mean_26 = mean(c_across(all_of(cols_26)), na.rm = TRUE)) %>%
+    ungroup() %>%
+    mutate(mean_15 = mean_15 + pseudocount, mean_26 = mean_26 + pseudocount, log2FC = log2(mean_26 / mean_15)) %>%
+    select(Accession, mean_15, mean_26, log2FC)
+  pvals <- map_dbl(seq_len(nrow(raw)), function(i) {
+    x15 <- as.numeric(raw[i, cols_15]); x26 <- as.numeric(raw[i, cols_26])
+    tryCatch(t.test(x15, x26)$p.value, error = function(e) NA)
+  })
+  d$pvalue <- pvals
+  d %>%
+    mutate(log2FC = if_else(is.finite(log2FC), log2FC, 0), significant = (pvalue < 0.05 & abs(log2FC) > 0.5), significant = replace_na(significant, FALSE)) %>%
+    rename(Gene = Accession) %>%
+    rename_with(~ paste0(., "_", suffix), .cols = c(mean_15, mean_26, log2FC, pvalue, significant))
+}
+```
+
+```{r read-data}
+read_accessions <- function(path) {
+  sh <- readxl::excel_sheets(path)
+  sheet <- if ("Venn analysis" %in% sh) "Venn analysis" else sh[1]
+  unique(na.omit(as.character(read_excel(path, sheet = sheet)[[1]])))
+}
+acc_37 <- read_accessions("37.xlsx")
+acc_55 <- read_accessions("55.xlsx")
+acc_73 <- read_accessions("73.xlsx")
+
+volcano_37 <- build_volcano("37.xlsx", cols_37_15, cols_37_26, "37")
+volcano_55 <- build_volcano("55.xlsx", cols_55_15, cols_55_26, "55")
+volcano_73 <- build_volcano("73.xlsx", cols_73_15, cols_73_26, "73")
+```
+
+# 2. Venn diagram (all proteins)
+
+```{r venn-all}
+venn_list <- list("37" = acc_37, "55" = acc_55, "73" = acc_73)
+p_venn <- ggvenn(venn_list, fill_color = c("#1f77b4", "#ff7f0e", "#2ca02c"), stroke_size = 0.5, set_name_size = 4, text_size = 3.5, show_percentage = FALSE) + theme(plot.margin = margin(10, 10, 10, 10))
+print(p_venn)
+ggsave("figures/Venn_37_55_73.pdf", plot = p_venn, width = 8, height = 7)
+```
+
+```{r venn-all-counts}
+only_37   <- setdiff(acc_37, c(acc_55, acc_73))
+only_55   <- setdiff(acc_55, c(acc_37, acc_73))
+only_73   <- setdiff(acc_73, c(acc_37, acc_55))
+in_37_55  <- intersect(acc_37, acc_55) %>% setdiff(acc_73)
+in_37_73  <- intersect(acc_37, acc_73) %>% setdiff(acc_55)
+in_55_73  <- intersect(acc_55, acc_73) %>% setdiff(acc_37)
+common_all <- Reduce(intersect, venn_list)
+tibble(Region = c("37 only", "55 only", "73 only", "37 & 55", "37 & 73", "55 & 73", "Common all"), Count = c(length(only_37), length(only_55), length(only_73), length(in_37_55), length(in_37_73), length(in_55_73), length(common_all))) %>% knitr::kable()
+```
+
+# 3. Venn diagram (significant proteins)
+
+```{r venn-sig}
+sig_37 <- volcano_37 %>% filter(significant_37) %>% pull(Gene)
+sig_55 <- volcano_55 %>% filter(significant_55) %>% pull(Gene)
+sig_73 <- volcano_73 %>% filter(significant_73) %>% pull(Gene)
+venn_list_sig <- list("37" = sig_37, "55" = sig_55, "73" = sig_73)
+p_venn_sig <- ggvenn(venn_list_sig, fill_color = c("#1f77b4", "#ff7f0e", "#2ca02c"), stroke_size = 0.5, set_name_size = 4, text_size = 3.5, show_percentage = FALSE) + theme(plot.margin = margin(10, 10, 10, 10))
+print(p_venn_sig)
+ggsave("figures/Venn_37_55_73_significant.pdf", plot = p_venn_sig, width = 8, height = 7)
+```
+
+```{r venn-sig-counts}
+only_37_sig   <- setdiff(sig_37, c(sig_55, sig_73))
+only_55_sig   <- setdiff(sig_55, c(sig_37, sig_73))
+only_73_sig   <- setdiff(sig_73, c(sig_37, sig_55))
+in_37_55_sig  <- intersect(sig_37, sig_55) %>% setdiff(sig_73)
+in_37_73_sig  <- intersect(sig_37, sig_73) %>% setdiff(sig_55)
+in_55_73_sig  <- intersect(sig_55, sig_73) %>% setdiff(sig_37)
+common_sig    <- Reduce(intersect, venn_list_sig)
+tibble(Region = c("37 only", "55 only", "73 only", "37 & 55", "37 & 73", "55 & 73", "Common all"), Count = c(length(only_37_sig), length(only_55_sig), length(only_73_sig), length(in_37_55_sig), length(in_37_73_sig), length(in_55_73_sig), length(common_sig))) %>% knitr::kable()
+```
+
+# 4. Venn diagram (top 20 significant per file)
+
+```{r venn-top20}
+sig_37_t20 <- volcano_37 %>% filter(significant_37) %>% arrange(pvalue_37) %>% slice_head(n = 20) %>% pull(Gene)
+sig_55_t20 <- volcano_55 %>% filter(significant_55) %>% arrange(pvalue_55) %>% slice_head(n = 20) %>% pull(Gene)
+sig_73_t20 <- volcano_73 %>% filter(significant_73) %>% arrange(pvalue_73) %>% slice_head(n = 20) %>% pull(Gene)
+venn_list_t20 <- list("37" = sig_37_t20, "55" = sig_55_t20, "73" = sig_73_t20)
+p_venn_t20 <- ggvenn(venn_list_t20, fill_color = c("#1f77b4", "#ff7f0e", "#2ca02c"), stroke_size = 0.5, set_name_size = 4, text_size = 3.5, show_percentage = FALSE) + theme(plot.margin = margin(10, 10, 10, 10))
+print(p_venn_t20)
+ggsave("figures/Venn_37_55_73_top20.pdf", plot = p_venn_t20, width = 8, height = 7)
+```
+
+# 5. Full table (all important info) and z-scores
+
+Build one table: Gene, Venn_region, volcano stats (mean_15, mean_26, log2FC, pvalue, significant) for 37, 55, 73, and z-scores for the 6 conditions (37_15DAA, 37_26DAA, 55_15DAA, 55_26DAA, 73_15DAA, 73_26DAA).
+
+```{r full-table}
+all_genes <- unique(c(acc_37, acc_55, acc_73))
+assign_venn_region <- function(g) {
+  in37 <- g %in% acc_37
+  in55 <- g %in% acc_55
+  in73 <- g %in% acc_73
+  case_when(
+    in37 & in55 & in73 ~ "Common_all_three",
+    in37 & in55 ~ "37_and_55",
+    in37 & in73 ~ "37_and_73",
+    in55 & in73 ~ "55_and_73",
+    in37 ~ "37_only",
+    in55 ~ "55_only",
+    in73 ~ "73_only",
+    TRUE ~ "none"
+  )
+}
+
+full <- tibble(Gene = all_genes) %>%
+  mutate(Venn_region = assign_venn_region(Gene)) %>%
+  left_join(volcano_37 %>% select(Gene, mean_15_37, mean_26_37, log2FC_37, pvalue_37, significant_37), by = "Gene") %>%
+  left_join(volcano_55 %>% select(Gene, mean_15_55, mean_26_55, log2FC_55, pvalue_55, significant_55), by = "Gene") %>%
+  left_join(volcano_73 %>% select(Gene, mean_15_73, mean_26_73, log2FC_73, pvalue_73, significant_73), by = "Gene")
+
+mean_cols <- c("mean_15_37", "mean_26_37", "mean_15_55", "mean_26_55", "mean_15_73", "mean_26_73")
+M <- as.matrix(full %>% select(all_of(mean_cols)))
+M_log <- log2(M + pseudocount)
+row_z <- function(m) {
+  keep <- rowSums(!is.na(m)) > 0
+  out <- m
+  out[] <- NA
+  if (sum(keep) == 0) return(out)
+  m2 <- m[keep, , drop = FALSE]
+  mu <- apply(m2, 1, mean, na.rm = TRUE)
+  s <- apply(m2, 1, sd, na.rm = TRUE)
+  s[is.na(s) | s == 0] <- 1
+  out[keep, ] <- sweep(sweep(m2, 1, mu, "-"), 1, s, "/")
+  out
+}
+z_mat <- row_z(M_log)
+colnames(z_mat) <- c("z_37_15DAA", "z_37_26DAA", "z_55_15DAA", "z_55_26DAA", "z_73_15DAA", "z_73_26DAA")
+full <- full %>% bind_cols(as_tibble(z_mat))
+```
+
+# 6. Heatmaps
+
+```{r heatmap-matrix}
+annotation_col <- tibble(Sample = c("37_15DAA", "55_15DAA", "73_15DAA", "37_26DAA", "55_26DAA", "73_26DAA")) %>%
+  mutate(Dataset = sub("_.*", "", Sample), Timepoint = if_else(grepl("_15", Sample), "15 DAA", "26 DAA")) %>%
+  column_to_rownames("Sample")
+annotation_colors <- list(Dataset = c("37" = "#1f77b4", "55" = "#ff7f0e", "73" = "#2ca02c"), Timepoint = c("15 DAA" = "#6baed6", "26 DAA" = "#fb6a4a"))
+
+mat_common_z <- full %>% filter(Venn_region == "Common_all_three") %>% select(starts_with("z_")) %>% as.matrix()
+rownames(mat_common_z) <- full %>% filter(Venn_region == "Common_all_three") %>% pull(Gene)
+mat_union_z <- full %>% filter(rowSums(!is.na(select(full, starts_with("z_")))) >= 4) %>% select(starts_with("z_")) %>% as.matrix()
+rownames(mat_union_z) <- full %>% filter(rowSums(!is.na(select(full, starts_with("z_")))) >= 4) %>% pull(Gene)
+if (nrow(mat_union_z) > 100) {
+  rv <- apply(mat_union_z, 1, function(x) var(x, na.rm = TRUE))
+  mat_union_z <- mat_union_z[order(-rv)[1:100], , drop = FALSE]
+}
+```
+
+```{r heatmap-common, fig.cap = "Heatmap: common proteins (in 37, 55, 73). Z-scored.", fig.width = 10, fig.height = max(5, min(16, nrow(mat_common_z) * 0.12))}
+if (nrow(mat_common_z) >= 1) {
+  row_hc <- if (nrow(mat_common_z) >= 2) { r <- cor(t(mat_common_z), use = "pairwise.complete.obs"); r[is.na(r)] <- 0; diag(r) <- 1; hclust(as.dist(1 - r)) } else FALSE
+  pheatmap(mat_common_z, cluster_rows = row_hc, cluster_cols = FALSE, scale = "none", color = colorRampPalette(c("#2166ac", "#f7f7f7", "#b2182b"))(100), border_color = NA, show_rownames = TRUE, show_colnames = TRUE, fontsize_row = max(5, min(9, 200 / nrow(mat_common_z))), fontsize_col = 12, angle_col = 45, gaps_col = 3, annotation_col = annotation_col, annotation_colors = annotation_colors, main = "Common (37 & 55 & 73)")
+}
+```
+
+```{r heatmap-union, fig.cap = "Heatmap: union of proteins (top 100 by variance). Z-scored.", fig.width = 10, fig.height = max(5, min(14, nrow(mat_union_z) * 0.1))}
+if (nrow(mat_union_z) >= 1) {
+  row_hc <- if (nrow(mat_union_z) >= 2) { r <- cor(t(mat_union_z), use = "pairwise.complete.obs"); r[is.na(r)] <- 0; diag(r) <- 1; hclust(as.dist(1 - r)) } else FALSE
+  pheatmap(mat_union_z, cluster_rows = row_hc, cluster_cols = FALSE, scale = "none", color = colorRampPalette(c("#2166ac", "#f7f7f7", "#b2182b"))(100), border_color = NA, show_rownames = TRUE, show_colnames = TRUE, fontsize_row = max(5, min(8, 150 / nrow(mat_union_z))), fontsize_col = 12, angle_col = 45, gaps_col = 3, annotation_col = annotation_col, annotation_colors = annotation_colors, main = "Union (top 100)", na_col = "gray90")
+}
+```
+
+```{r heatmap-save}
+if (nrow(mat_common_z) >= 1) {
+  row_hc <- if (nrow(mat_common_z) >= 2) { r <- cor(t(mat_common_z), use = "pairwise.complete.obs"); r[is.na(r)] <- 0; diag(r) <- 1; hclust(as.dist(1 - r)) } else FALSE
+  ht <- pheatmap(mat_common_z, cluster_rows = row_hc, cluster_cols = FALSE, scale = "none", color = colorRampPalette(c("#2166ac", "#f7f7f7", "#b2182b"))(100), border_color = NA, show_rownames = TRUE, show_colnames = TRUE, fontsize_row = max(5, min(9, 200 / nrow(mat_common_z))), fontsize_col = 12, angle_col = 45, gaps_col = 3, annotation_col = annotation_col, annotation_colors = annotation_colors, main = "Common (37 & 55 & 73)", silent = TRUE)
+  pdf("figures/Heatmap_37_55_73_common.pdf", width = 10, height = max(5, min(16, nrow(mat_common_z) * 0.12)))
+  grid.newpage(); grid.draw(ht$gtable); dev.off()
+  png("figures/Heatmap_37_55_73_common.png", width = 3200, height = 2000, res = 300)
+  grid.newpage(); grid.draw(ht$gtable); dev.off()
+}
+if (nrow(mat_union_z) >= 1) {
+  row_hc <- if (nrow(mat_union_z) >= 2) { r <- cor(t(mat_union_z), use = "pairwise.complete.obs"); r[is.na(r)] <- 0; diag(r) <- 1; hclust(as.dist(1 - r)) } else FALSE
+  ht <- pheatmap(mat_union_z, cluster_rows = row_hc, cluster_cols = FALSE, scale = "none", color = colorRampPalette(c("#2166ac", "#f7f7f7", "#b2182b"))(100), border_color = NA, show_rownames = TRUE, show_colnames = TRUE, fontsize_row = max(5, min(8, 150 / nrow(mat_union_z))), fontsize_col = 12, angle_col = 45, gaps_col = 3, annotation_col = annotation_col, annotation_colors = annotation_colors, main = "Union", na_col = "gray90", silent = TRUE)
+  pdf("figures/Heatmap_37_55_73_union.pdf", width = 10, height = max(5, min(14, nrow(mat_union_z) * 0.1)))
+  grid.newpage(); grid.draw(ht$gtable); dev.off()
+  png("figures/Heatmap_37_55_73_union.png", width = 3200, height = 2000, res = 300)
+  grid.newpage(); grid.draw(ht$gtable); dev.off()
+}
+```
+
+# 7. Excel — all important info
+
+One workbook: **Summary**, **All_proteins_37_55_73** (full table with Venn_region, means, log2FC, pvalue, significant, z-scores), **Significant_only**, region sheets, **Heatmap_common**, **Heatmap_union**.
+
+```{r excel-export}
+summary_tbl <- tibble(
+  Region = c("37 only", "55 only", "73 only", "37 & 55", "37 & 73", "55 & 73", "Common all"),
+  Count_all = c(length(only_37), length(only_55), length(only_73), length(in_37_55), length(in_37_73), length(in_55_73), length(common_all)),
+  Count_significant = c(length(only_37_sig), length(only_55_sig), length(only_73_sig), length(in_37_55_sig), length(in_37_73_sig), length(in_55_73_sig), length(common_sig))
+)
+
+significant_only <- full %>% filter(significant_37 | significant_55 | significant_73)
+heatmap_common_ids <- full %>% filter(Venn_region == "Common_all_three") %>% pull(Gene)
+heatmap_union_ids <- full %>% filter(rowSums(!is.na(select(full, starts_with("z_")))) >= 4) %>% pull(Gene)
+if (length(heatmap_union_ids) > 100) {
+  u <- full %>% filter(Gene %in% heatmap_union_ids) %>% select(Gene, starts_with("z_"))
+  v <- apply(select(u, -Gene), 1, function(x) var(x, na.rm = TRUE))
+  heatmap_union_ids <- u$Gene[order(-v)[1:100]]
+}
+
+sheets_list <- list(
+  Summary = summary_tbl,
+  All_proteins_37_55_73 = full,
+  Significant_only = significant_only,
+  Common_all_three = full %>% filter(Venn_region == "Common_all_three"),
+  "37_only" = full %>% filter(Venn_region == "37_only"),
+  "55_only" = full %>% filter(Venn_region == "55_only"),
+  "73_only" = full %>% filter(Venn_region == "73_only"),
+  "37_and_55" = full %>% filter(Venn_region == "37_and_55"),
+  "37_and_73" = full %>% filter(Venn_region == "37_and_73"),
+  "55_and_73" = full %>% filter(Venn_region == "55_and_73"),
+  Heatmap_common = full %>% filter(Gene %in% heatmap_common_ids),
+  Heatmap_union = full %>% filter(Gene %in% heatmap_union_ids)
+)
+
+out_path <- "Results_37_55_73_full.xlsx"
+write_xlsx(sheets_list, out_path)
+```
+
+**Saved:** `Results_37_55_73_full.xlsx`
+
+- **Summary** — counts (all + significant) per region.
+- **All_proteins_37_55_73** — every protein: Gene, Venn_region, mean_15_37, mean_26_37, log2FC_37, pvalue_37, significant_37 (same for 55, 73), z_37_15DAA, z_37_26DAA, z_55_15DAA, z_55_26DAA, z_73_15DAA, z_73_26DAA.
+- **Significant_only** — same columns, only significant in at least one file.
+- **Common_all_three**, **37_only**, **55_only**, **73_only**, **37_and_55**, **37_and_73**, **55_and_73** — same full columns, filtered by region.
+- **Heatmap_common** / **Heatmap_union** — proteins in each heatmap with full stats and z-scores.
+
+# Session info
+
+```{r session-info}
+sessionInfo()
+```
